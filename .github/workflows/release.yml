@@ -44,6 +44,7 @@ jobs:
       - name: Install Linux container base packages
         if: matrix.name == 'linux'
         run: |
+          dpkg --add-architecture i386
           apt-get update
           DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y --no-install-recommends \
             ca-certificates tzdata git curl wget file build-essential \
