@@ -1,0 +1,238 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ master ]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.0.0). Leave empty for build-only.'
+        required: false
+        default: ''
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-latest
+            container: ubuntu:20.04
+            cc: clang-8
+            cxx: clang++-8
+          - name: windows
+            os: windows-2022
+            cc: msvc
+            cxx: msvc
+
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+
+    env:
+      SDKS: tf2
+      MMSOURCE_VERSION: '1.11'
+      SOURCEMOD_VERSION: '1.12'
+      AMBUILD_COMMIT: '25a23ac92307eb1e181fd3e7d9385412d4034532'
+      SDK_CACHE: sdk-cache
+
+    steps:
+      - name: Install Linux container base packages
+        if: matrix.name == 'linux'
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y --no-install-recommends \
+            ca-certificates tzdata git curl wget file build-essential \
+            python3 python3-pip python3-dev python3-distutils \
+            gcc-multilib g++-multilib libstdc++6 lib32stdc++6 \
+            libc6-dev libc6-dev-i386 linux-libc-dev linux-libc-dev:i386 \
+            lib32z1-dev ${{ matrix.cc }}
+          ln -sf /usr/bin/python3 /usr/local/bin/python
+
+      - name: Checkout vphysics
+        uses: actions/checkout@v4
+        with:
+          path: vphysics
+
+      - name: Checkout SourceMod
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/sourcemod
+          ref: ${{ env.SOURCEMOD_VERSION }}-dev
+          submodules: true
+          path: ${{ env.SDK_CACHE }}/sourcemod
+
+      - name: Checkout Metamod:Source
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/metamod-source
+          ref: ${{ env.MMSOURCE_VERSION }}-dev
+          path: ${{ env.SDK_CACHE }}/metamod
+
+      - name: Checkout HL2SDK (TF2)
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/hl2sdk
+          ref: tf2
+          path: ${{ env.SDK_CACHE }}/hl2sdk-tf2
+
+      - name: Checkout AMBuild
+        uses: actions/checkout@v4
+        with:
+          repository: alliedmodders/ambuild
+          ref: ${{ env.AMBUILD_COMMIT }}
+          path: ${{ env.SDK_CACHE }}/ambuild
+
+      - name: Setup Python (Windows)
+        if: matrix.name == 'windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup MSVC x86 (Windows)
+        if: matrix.name == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Install AMBuild
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ./${{ env.SDK_CACHE }}/ambuild
+
+      - name: Configure & Build (Linux)
+        if: matrix.name == 'linux'
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        working-directory: vphysics
+        run: |
+          mkdir -p build
+          cd build
+          python ../configure.py \
+            --enable-optimize \
+            --sdks=${{ env.SDKS }} \
+            --mms-path="$GITHUB_WORKSPACE/${{ env.SDK_CACHE }}/metamod" \
+            --hl2sdk-root="$GITHUB_WORKSPACE/${{ env.SDK_CACHE }}" \
+            --sm-path="$GITHUB_WORKSPACE/${{ env.SDK_CACHE }}/sourcemod"
+          ambuild
+
+      - name: Verify Linux binary
+        if: matrix.name == 'linux'
+        run: |
+          SO="vphysics/build/package/addons/sourcemod/extensions/vphysics.ext.2.tf2.so"
+          file "$SO"
+          readelf -d "$SO" | grep NEEDED
+          if readelf -d "$SO" | grep -q "libstdc++"; then
+            echo "ERROR: libstdc++ dependency detected"
+            exit 1
+          fi
+          if nm -D -u "$SO" | grep -E "gxx_personality|finite"; then
+            echo "ERROR: forbidden undefined symbol detected"
+            exit 1
+          fi
+          cat <<'EOF' > /tmp/test_dlopen.c
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+            void *h = dlopen(argv[1], RTLD_NOW);
+            if (!h) { fprintf(stderr, "FAIL: %s\n", dlerror()); return 1; }
+            void *sm = dlsym(h, "GetSMExtAPI");
+            void *mm = dlsym(h, "CreateInterface_MMS");
+            printf("OK: loaded=%p GetSMExtAPI=%p CreateInterface_MMS=%p\n", h, sm, mm);
+            return (sm && mm) ? 0 : 1;
+          }
+          EOF
+          gcc -m32 /tmp/test_dlopen.c -ldl -o /tmp/test_dlopen
+          LD_LIBRARY_PATH="$GITHUB_WORKSPACE/${{ env.SDK_CACHE }}/hl2sdk-tf2/lib/public/linux" \
+            /tmp/test_dlopen "$GITHUB_WORKSPACE/$SO"
+
+      - name: Configure & Build (Windows)
+        if: matrix.name == 'windows'
+        working-directory: vphysics
+        shell: cmd
+        run: |
+          mkdir build
+          cd build
+          python ..\configure.py ^
+            --enable-optimize ^
+            --sdks=%SDKS% ^
+            --mms-path="%GITHUB_WORKSPACE%\%SDK_CACHE%\metamod" ^
+            --hl2sdk-root="%GITHUB_WORKSPACE%\%SDK_CACHE%" ^
+            --sm-path="%GITHUB_WORKSPACE%\%SDK_CACHE%\sourcemod"
+          ambuild
+
+      - name: Verify Windows binary
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $dll = "vphysics/build/package/addons/sourcemod/extensions/vphysics.ext.2.tf2.dll"
+          if (-not (Test-Path $dll)) { throw "Missing $dll" }
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          if ($machine -ne 0x014c) { throw ("Expected x86 (0x014C), got 0x{0:X4}" -f $machine) }
+          Write-Host ("OK: {0} ({1:N0} bytes, PE32 x86)" -f $dll, $bytes.Length)
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vphysics-${{ matrix.name }}
+          path: vphysics/build/package
+
+  release:
+    needs: [ build ]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.tag_name != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ inputs.tag_name }}"
+          fi
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: vphysics-linux
+          path: dist/linux
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: vphysics-windows
+          path: dist/windows
+
+      - name: Create release archives
+        run: |
+          TAG="${{ steps.tag.outputs.name }}"
+          mkdir -p dist/all dist/release
+          cp -r dist/linux/. dist/all/
+          cp -r dist/windows/. dist/all/
+
+          (cd dist/linux && tar -czf "../release/vphysics-${TAG}-linux.tar.gz" .)
+          (cd dist/windows && zip -r "../release/vphysics-${TAG}-windows.zip" .)
+          (cd dist/all && zip -r "../release/vphysics-${TAG}-all.zip" .)
+          ls -lh dist/release
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: VPhysics ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: |
+            dist/release/vphysics-${{ steps.tag.outputs.name }}-linux.tar.gz
+            dist/release/vphysics-${{ steps.tag.outputs.name }}-windows.zip
+            dist/release/vphysics-${{ steps.tag.outputs.name }}-all.zip
